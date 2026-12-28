@@ -1,35 +1,46 @@
 # git-to-context (gtc)
 
+[![Latest release](https://img.shields.io/github/v/release/ivanbaluta/git-to-context)](https://github.com/ivanbaluta/git-to-context/releases/latest)
+[![CLI tests](https://github.com/ivanbaluta/git-to-context/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ivanbaluta/git-to-context/actions/workflows/ci.yml)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/downloads/)
+[![License 0BSD](https://img.shields.io/badge/license-0BSD-blue)](LICENSE)
+
 `gtc` turns a project or a set of Git changes into one HTML page. Browse the code, then copy it into [Google AI Studio](https://aistudio.google.com/) or another chat for a second opinion. You can review local changes before you commit or push them.
 
-## Installation
+## Quick start
 
-Requires Python 3.10+ and Git.
+With Python 3.10+ and Git installed, run these commands from the repository you want to review.
 
 ```bash
-git clone https://github.com/ivanbaluta/git-to-context.git
-cd git-to-context
-python -m pip install -e .
+python -m pip install "git+https://github.com/ivanbaluta/git-to-context.git@v0.1.1"
+gtc . --diff HEAD
 ```
+
+Your browser opens a local report with staged changes, unstaged changes, and new files. If you have no local changes, try `gtc .` to browse the whole project.
+
+In this example, orders of exactly $50 now qualify for free shipping. The report includes the new test before you run `git add` and skips `uv.lock`.
+
+![Human view showing the project tree, the skipped lock file, and the change from > 50 to >= 50 in shipping.py](docs/screenshots/human-view.png)
 
 ## Use with Google AI Studio
 
-From your project directory, choose how much context to share.
-
-```bash
-gtc .               # Browse the whole project
-gtc . --diff HEAD   # Review staged, unstaged, and new files since the last commit
-```
+Pasting the report into a chat shares it with that service. Check for secrets and private data first, including in new files and deleted lines.
 
 1. In **Human** view, check the patch, the full files, and the list of skipped items. Use Ctrl+F to search across the page.
 2. Switch to **LLM** view. The page selects the structured text (CXML) for you. Copy it with Ctrl+C or Cmd+C.
-3. Paste it into a new chat in Google AI Studio and ask a specific question. For example, "Which behavior changed, and what regression test would catch a mistake here?"
+3. Paste it into a new chat in Google AI Studio and ask a specific question. For the example above, try "Would the new test fail with the old shipping rule? What other boundary cases should I test?"
 
-`gtc` builds the report locally. Pasting the text into a chat shares it with that service. Check for secrets and private data first. The report can include new files and deleted lines.
+<details>
+<summary>See the same change in LLM view</summary>
+
+<img src="docs/screenshots/llm-view.png" alt="LLM view with the Git patch, shipping.py, and the new test for a $50 order selected for copying as CXML">
+
+</details>
 
 ## Browse a project
 
 ```bash
+gtc .                                     # Whole project
 gtc . --ref main                          # Local branch
 gtc https://github.com/karpathy/nanoGPT   # GitHub repository
 ```
@@ -66,11 +77,14 @@ If the base revision is invalid, `gtc` exits with an error and leaves any previo
 - The patch also excludes common lock files and changes where either version exceeds the size limit.
 - If a patch contains invalid UTF-8, `gtc` warns you and displays undecodable bytes as `\xNN`. This can happen when a file was converted to UTF-8.
 
-## Run the tests
+## Development
 
-After installation, run the CLI tests from the project root.
+Clone the repository, install `gtc` in editable mode, and run the CLI tests.
 
 ```bash
+git clone https://github.com/ivanbaluta/git-to-context.git
+cd git-to-context
+python -m pip install -e .
 python -m unittest discover -s tests -v
 ```
 
@@ -78,4 +92,4 @@ python -m unittest discover -s tests -v
 
 Based on the original [rendergit](https://github.com/karpathy/rendergit) by Andrej Karpathy.
 
-Licensed under [0BSD](https://spdx.org/licenses/0BSD.html).
+Licensed under [0BSD](LICENSE).
