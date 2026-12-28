@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "git-to-context"
-version = "0.1.0"
+version = "0.1.1"
 description = "Flatten any git repo or local directory into a single static HTML page for humans or LLMs"
 readme = "README.md"
 license = "0BSD"

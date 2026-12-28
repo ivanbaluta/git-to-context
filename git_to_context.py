@@ -5,14 +5,16 @@ Flatten a GitHub repo into a single static HTML page for fast skimming and Ctrl+
 
 from __future__ import annotations
 import argparse
+import codecs
+import errno
 import html
 import os
 import pathlib
-import shutil
 import subprocess
 import sys
 import tempfile
 import webbrowser
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import List
 
@@ -80,25 +82,29 @@ LOCK_FILES = {
 
 
 @dataclass
-class RenderDecision:
-    include: bool
-    reason: str  # "ok" | "binary" | "too_large" | "ignored"
-
-
-@dataclass
 class FileInfo:
     path: pathlib.Path  # absolute path on disk
     rel: str  # path relative to repo root (slash-separated)
     size: int
-    decision: RenderDecision
+    skip_reason: str | None
 
 
 def run(
-    cmd: List[str], cwd: str | None = None, check: bool = True
-) -> subprocess.CompletedProcess:
+    cmd: List[str], cwd: str | None = None, input_text: str | None = None
+) -> bytes:
+    # A hook's repository settings would redirect even a temporary checkout
+    # back to the caller's working tree or index.
+    env = os.environ.copy()
+    for key in (
+        "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+    ):
+        env.pop(key, None)
+    # Decode in the caller. On Windows a decoding error in a subprocess reader
+    # thread can otherwise leave stdout as None.
     return subprocess.run(
-        cmd, cwd=cwd, check=check, text=True, capture_output=True, encoding="utf-8"
-    )
+        cmd, cwd=cwd, env=env, check=True, capture_output=True,
+        input=input_text.encode("utf-8") if input_text is not None else None,
+    ).stdout
 
 
 def git_clone(
@@ -116,10 +122,27 @@ def git_clone(
 
 def git_head_commit(repo_dir: str) -> str:
     try:
-        cp = run(["git", "rev-parse", "HEAD"], cwd=repo_dir)
-        return cp.stdout.strip()
-    except Exception:
+        return run(["git", "rev-parse", "HEAD"], cwd=repo_dir).decode().strip()
+    except (FileNotFoundError, subprocess.CalledProcessError):
         return "(unknown)"
+
+
+def resolve_diff_base(repo_dir: pathlib.Path, ref: str, is_url: bool) -> str:
+    """Pin both diff passes to the same commit, even if the branch moves."""
+    commands = [
+        ["git", "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"]
+    ]
+    if is_url:
+        # Only fall back to an exact branch. HEAD~1 must refer to the checkout.
+        commands.append(
+            ["git", "show-ref", "--verify", "--hash", f"refs/remotes/origin/{ref}"]
+        )
+    for cmd in commands:
+        try:
+            return run(cmd, cwd=str(repo_dir)).decode().strip()
+        except subprocess.CalledProcessError as exc:
+            error = exc.stderr.decode(errors="replace").strip()
+    raise ValueError(f"Cannot resolve --diff base '{ref}'. {error}")
 
 
 def bytes_human(n: int) -> str:
@@ -137,115 +160,139 @@ def bytes_human(n: int) -> str:
 
 
 def looks_binary(path: pathlib.Path) -> bool:
-    ext = path.suffix.lower()
-    if ext in BINARY_EXTENSIONS:
-        return True
     try:
         with path.open("rb") as f:
             chunk = f.read(8192)
-        if b"\x00" in chunk:
-            return True
-        # Heuristic: try UTF-8 decode; if it hard-fails, likely binary
-        try:
-            chunk.decode("utf-8")
-        except UnicodeDecodeError:
-            return True
-        return False
-    except Exception:
-        # If unreadable, treat as binary to be safe
+        # The sample can end in the middle of a multi-byte character.
+        codecs.getincrementaldecoder("utf-8")().decode(chunk, final=len(chunk) < 8192)
+        return b"\x00" in chunk
+    except (OSError, UnicodeDecodeError):
         return True
 
 
-def decide_file(
-    path: pathlib.Path, repo_root: pathlib.Path, max_bytes: int
-) -> FileInfo:
-    rel = str(path.relative_to(repo_root)).replace(os.sep, "/")
-    try:
-        size = path.stat().st_size
-    except FileNotFoundError:
-        size = 0
-
-    # Ignore VCS and build junk
-    if "/.git/" in f"/{rel}/" or rel.startswith(".git/"):
-        return FileInfo(path, rel, size, RenderDecision(False, "ignored"))
-
-    # Ignore lock files
+def skip_reason(path: pathlib.Path, size: int, max_bytes: int) -> str | None:
     if path.name in LOCK_FILES:
-        return FileInfo(path, rel, size, RenderDecision(False, "lock_file"))
-
+        return "lock_file"
     if size > max_bytes:
-        return FileInfo(path, rel, size, RenderDecision(False, "too_large"))
-    if looks_binary(path):
-        return FileInfo(path, rel, size, RenderDecision(False, "binary"))
+        return "too_large"
+    if path.suffix.lower() in BINARY_EXTENSIONS:
+        return "binary"
+    return None
 
-    return FileInfo(path, rel, size, RenderDecision(True, "ok"))
 
-
-def get_git_files(repo_root: pathlib.Path) -> List[pathlib.Path]:
-    """
-    Retrieve a list of repository files using git, respecting .gitignore.
-    Falls back to a recursive glob if not in a git repository.
-    """
+def get_git_files(repo_root: pathlib.Path, *, untracked_only: bool = False) -> set[str]:
+    cmd = ["git", "ls-files", "-z", "--others", "--exclude-standard"]
+    if not untracked_only:
+        cmd.append("--cached")
     try:
-        # --cached: tracked files
-        # --others: untracked files
-        # --exclude-standard: respect .gitignore
-        # -z: zero-byte separated output
-        cp = run(
-            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-            cwd=str(repo_root),
-        )
-        rel_paths = [p for p in cp.stdout.split("\0") if p]
-        return [repo_root / p for p in rel_paths]
-    except Exception:
-        # Fallback for non-git directories
-        return [
-            p for p in repo_root.rglob("*") if p.is_file() and ".git" not in p.parts
-        ]
-
-
-def get_changed_files(repo_root: pathlib.Path, diff_ref: str) -> List[pathlib.Path]:
-    """Get list of modified or added files compared to a specific ref."""
-    try:
-        # --diff-filter=ACMR excludes deleted files since we can't read their contents anyway
-        cp = run(
-            ["git", "diff", "--name-only", "--diff-filter=ACMR", diff_ref],
-            cwd=str(repo_root),
-        )
-        rel_paths = [p for p in cp.stdout.split("\n") if p.strip()]
-        return [repo_root / p for p in rel_paths]
-    except Exception as e:
-        print(f"⚠️ Warning: Failed to get changed files: {e}", file=sys.stderr)
-        return []
-
-
-def get_patch(repo_root: pathlib.Path, diff_ref: str) -> str:
-    """Get the raw unified git diff patch."""
-    try:
-        cp = run(["git", "diff", diff_ref], cwd=str(repo_root))
-        return cp.stdout
-    except Exception:
-        return ""
+        return set(run(cmd, cwd=str(repo_root)).decode().split("\0")) - {""}
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        if untracked_only or (repo_root / ".git").exists():
+            raise
+        return {
+            p.relative_to(repo_root).as_posix()
+            for p in repo_root.rglob("*") if p.is_file() and ".git" not in p.parts
+        }
 
 
 def collect_files(
-    repo_root: pathlib.Path, max_bytes: int, diff_ref: str | None = None
+    repo_root: pathlib.Path, max_bytes: int, paths: set[str], out_path: pathlib.Path
 ) -> List[FileInfo]:
-    """Collect and classify files, optionally filtering only those changed against diff_ref."""
     infos: List[FileInfo] = []
-
-    if diff_ref:
-        file_paths = get_changed_files(repo_root, diff_ref)
-    else:
-        file_paths = get_git_files(repo_root)
-
-    for p in file_paths:
-        if p.is_symlink() or not p.is_file():
+    for rel in sorted(paths):
+        p = repo_root / rel
+        if p == out_path or p.is_symlink() or not p.is_file():
             continue
-        infos.append(decide_file(p, repo_root, max_bytes))
-
-    infos.sort(key=lambda x: x.rel)
+        size = p.stat().st_size
+        reason = skip_reason(p, size, max_bytes)
+        if not reason and looks_binary(p):
+            reason = "binary"
+        infos.append(FileInfo(p, rel, size, reason))
     return infos
+
+
+def read_patch(cmd: List[str], cwd: str, paths: List[str]) -> bytes:
+    """Split literal paths only when the OS rejects the command line length."""
+    if not paths:
+        return b""
+    try:
+        return run(cmd + paths, cwd=cwd)
+    except OSError as exc:
+        too_long = exc.errno == errno.E2BIG or getattr(exc, "winerror", None) == 206
+        if not too_long or len(paths) == 1:
+            raise
+    mid = len(paths) // 2
+    return read_patch(cmd, cwd, paths[:mid]) + read_patch(cmd, cwd, paths[mid:])
+
+
+def collect_diff(
+    repo_root: pathlib.Path, diff_ref: str, max_bytes: int, out_path: pathlib.Path
+) -> tuple[List[FileInfo], str]:
+    """Collect working files and a patch scoped to the same directory and filters."""
+    cwd = str(repo_root)
+    diff = [
+        "git", "--literal-pathspecs", "-c", "core.quotePath=false", "diff", "--relative",
+        "--no-ext-diff", "--no-textconv", "--no-color",
+    ]
+    base = [diff_ref, "--"]
+    # With renames split, each raw record has exactly one NUL-delimited path.
+    raw = run(diff + ["--raw", "--no-abbrev", "--no-renames", "-z"] + base + ["."], cwd=cwd)
+    fields = iter(raw.decode().split("\0")[:-1])
+    patch_paths = set()
+    directories = set()
+    deleted = set()
+    old_blobs = {}
+    for header in fields:
+        rel = next(fields)
+        directories.update(pathlib.PurePosixPath(rel).parents)
+        old_mode, new_mode, old_id, _, status = header[1:].split()
+        if {old_mode, new_mode} & {"120000", "160000"}:
+            continue  # Symlinks and submodules
+        patch_paths.add(rel)
+        if status == "D":
+            deleted.add(rel)
+        if status != "A":
+            old_blobs[rel] = old_id
+
+    # A deleted path can still exist as an ignored local file after git rm --cached.
+    paths = (patch_paths - deleted) | get_git_files(repo_root, untracked_only=True)
+    infos = collect_files(repo_root, max_bytes, paths, out_path)
+    patch_paths.difference_update(i.rel for i in infos if i.skip_reason)
+    if out_path.is_relative_to(repo_root):
+        patch_paths.discard(out_path.relative_to(repo_root).as_posix())
+
+    # Deleted and truncated files can still contribute their entire old contents.
+    if old_blobs:
+        sizes = run(
+            ["git", "cat-file", "--batch-check=%(objectsize)"],
+            cwd=cwd,
+            input_text="\n".join(old_blobs.values()) + "\n",
+        ).splitlines()
+        for rel, size in zip(old_blobs, sizes, strict=True):
+            reason = skip_reason(pathlib.Path(rel), int(size), max_bytes)
+            if reason:
+                patch_paths.discard(rel)
+                if rel in deleted and rel not in paths:
+                    infos.append(FileInfo(repo_root / rel, rel, int(size), reason))
+
+    # Even literal Git paths match descendants. When a file becomes a directory
+    # or vice versa, keep each side from pulling in filtered paths on the other.
+    if any(str(d) in patch_paths for d in directories):
+        diff.append("--no-renames")
+        patch_bytes = read_patch(
+            diff + ["--diff-filter=D"] + base, cwd, sorted(patch_paths & deleted)
+        )
+        patch_bytes += read_patch(
+            diff + ["--diff-filter=d"] + base, cwd, sorted(patch_paths - deleted)
+        )
+    else:
+        patch_bytes = read_patch(diff + base, cwd, sorted(patch_paths))
+    try:
+        patch = patch_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        print("Warning: Escaping non-UTF-8 bytes in the Git patch.", file=sys.stderr)
+        patch = patch_bytes.decode("utf-8", errors="backslashreplace")
+    return infos, patch.replace("\r\n", "\n")
 
 
 def generate_tree_from_infos(infos: List[FileInfo], root_name: str) -> str:
@@ -306,9 +353,7 @@ def slugify(path_str: str) -> str:
     return "".join(out)
 
 
-def generate_cxml_text(
-    infos: List[FileInfo], repo_dir: pathlib.Path, patch_text: str = ""
-) -> str:
+def generate_cxml_text(rendered: List[FileInfo], patch_text: str = "") -> str:
     """Generate CXML format text for LLM consumption, optionally including a git patch."""
     lines = ["<documents>"]
 
@@ -320,7 +365,6 @@ def generate_cxml_text(
         lines.append("</document_content>")
         lines.append("</document>")
 
-    rendered = [i for i in infos if i.decision.include]
     for index, i in enumerate(rendered, 1):
         lines.append(f'<document index="{index}">')
         lines.append(f"<source>{i.rel}</source>")
@@ -351,21 +395,13 @@ def build_html(
     pygments_css = formatter.get_style_defs(".highlight")
 
     # Stats
-    rendered = [i for i in infos if i.decision.include]
-    skipped_binary = [i for i in infos if i.decision.reason == "binary"]
-    skipped_large = [i for i in infos if i.decision.reason == "too_large"]
-    skipped_ignored = [i for i in infos if i.decision.reason == "ignored"]
-    skipped_locks = [i for i in infos if i.decision.reason == "lock_file"]
-    total_files = (
-        len(rendered)
-        + len(skipped_binary)
-        + len(skipped_large)
-        + len(skipped_ignored)
-        + len(skipped_locks)
-    )
+    rendered = [i for i in infos if not i.skip_reason]
+    skipped_binary = [i for i in infos if i.skip_reason == "binary"]
+    skipped_large = [i for i in infos if i.skip_reason == "too_large"]
+    skipped_locks = [i for i in infos if i.skip_reason == "lock_file"]
 
-    tree_text = generate_tree_from_infos(infos, repo_dir.name)
-    cxml_text = generate_cxml_text(infos, repo_dir, patch_text)
+    tree_text = generate_tree_from_infos(rendered, repo_dir.name)
+    cxml_text = generate_cxml_text(rendered, patch_text)
 
     toc_items: List[str] = []
     sections: List[str] = []
@@ -554,7 +590,7 @@ def build_html(
         <div><strong>Repository:</strong> <a href="{html.escape(source_name)}">{html.escape(source_name)}</a></div>
         <small><strong>HEAD commit:</strong> {html.escape(head_commit)}</small>
         <div class="counts">
-            <strong>Total files:</strong> {total_files} · <strong>Rendered:</strong> {len(rendered)} · <strong>Skipped:</strong> {len(skipped_binary) + len(skipped_large) + len(skipped_ignored) + len(skipped_locks)}
+            <strong>Total files:</strong> {len(infos)} · <strong>Rendered:</strong> {len(rendered)} · <strong>Skipped:</strong> {len(infos) - len(rendered)}
         </div>
         </div>
     </section>
@@ -632,12 +668,12 @@ def main() -> int:
     ap.add_argument(
         "-r",
         "--ref",
-        help="Specific branch, tag, or commit to render (e.g., main, v1.0.0, a1b2c3d)",
+        help="Render a branch or tag, or a commit in a local repository",
     )
     ap.add_argument(
         "-d",
         "--diff",
-        help="Render only changes compared to this ref (e.g., main, HEAD~1)",
+        help="Compare with a ref (e.g., HEAD or main), including non-ignored untracked files",
     )
     ap.add_argument(
         "-o", "--out", help="Output HTML file path (default: temporary file)"
@@ -646,7 +682,7 @@ def main() -> int:
         "--max-bytes",
         type=int,
         default=MAX_DEFAULT_BYTES,
-        help="Max file size to render",
+        help="Maximum file size in bytes (default: %(default)s)",
     )
     ap.add_argument(
         "--no-open", action="store_true", help="Don't open the HTML file in browser"
@@ -654,15 +690,42 @@ def main() -> int:
     args = ap.parse_args()
 
     is_url = args.source.startswith(("http://", "https://", "git@"))
+    if not is_url and not pathlib.Path(args.source).is_dir():
+        ap.error(f"Directory {args.source} does not exist")
+    if args.diff == "" or args.ref == "":
+        ap.error("Git references cannot be empty")
+    if args.diff and ".." in args.diff:
+        ap.error(
+            "--diff takes one base revision. "
+            "Use --ref TARGET --diff BASE to compare two revisions"
+        )
+    if args.max_bytes < 0:
+        ap.error("--max-bytes must be non-negative")
+
+    try:
+        return render(args, is_url)
+    except subprocess.CalledProcessError as exc:
+        error = exc.stderr.decode(errors="replace").strip()
+        print(f"Git error: {error or exc}", file=sys.stderr)
+    except (OSError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+    return 1
+
+
+def render(args: argparse.Namespace, is_url: bool) -> int:
     needs_clone = is_url or args.ref is not None
-    tmpdir = None
-
-    if needs_clone:
-        tmpdir = tempfile.mkdtemp(prefix="flatten_repo_")
-        repo_dir = pathlib.Path(tmpdir, "repo")
-
+    source = args.source if is_url else str(pathlib.Path(args.source).resolve())
+    repo_name = pathlib.Path(source).name
+    if is_url:
+        repo_name = repo_name.removesuffix(".git")
+    default_out = pathlib.Path(tempfile.gettempdir()) / f"{repo_name}.html"
+    out_path = pathlib.Path(args.out or default_out).resolve()
+    temp = (
+        tempfile.TemporaryDirectory(prefix="gtc-review-") if needs_clone else nullcontext()
+    )
+    with temp as tmpdir:
+        repo_dir = pathlib.Path(tmpdir, "repo") if tmpdir else pathlib.Path(source)
         if is_url:
-            repo_name = args.source.rstrip("/").split("/")[-1].replace(".git", "")
             print(
                 f"📁 Cloning {args.source} (ref: {args.ref or 'HEAD'}) to temporary directory...",
                 file=sys.stderr,
@@ -670,33 +733,19 @@ def main() -> int:
             git_clone(
                 args.source, str(repo_dir), args.ref, full_history=bool(args.diff)
             )
-        else:
-            repo_dir_source = pathlib.Path(args.source).resolve()
-            if not repo_dir_source.is_dir():
-                print(
-                    f"❌ Error: Directory {repo_dir_source} does not exist.",
-                    file=sys.stderr,
-                )
-                return 1
-            repo_name = repo_dir_source.name
+        elif args.ref:
             print(
                 f"📁 Cloning local repo to temporary directory to checkout ref '{args.ref}'...",
                 file=sys.stderr,
             )
-            run(["git", "clone", str(repo_dir_source), str(repo_dir)])
-            run(["git", "checkout", args.ref], cwd=str(repo_dir))
-    else:
-        repo_dir = pathlib.Path(args.source).resolve()
-        if not repo_dir.is_dir():
-            print(f"❌ Error: Directory {repo_dir} does not exist.", file=sys.stderr)
-            return 1
-        repo_name = repo_dir.name
-        print(f"📁 Using local directory: {repo_dir}", file=sys.stderr)
+            # Mirror refs so origin/main still names the source's remote-tracking
+            # branch. Only the temporary clone gets a detached working tree.
+            run(["git", "clone", "--mirror", source, str(repo_dir / ".git")])
+            run(["git", "config", "--local", "core.bare", "false"], cwd=str(repo_dir))
+            run(["git", "checkout", "--detach", args.ref, "--"], cwd=str(repo_dir))
+        else:
+            print(f"📁 Using local directory: {repo_dir}", file=sys.stderr)
 
-    if args.out is None:
-        args.out = str(pathlib.Path(tempfile.gettempdir()) / f"{repo_name}.html")
-
-    try:
         head = git_head_commit(str(repo_dir))
         status_msg = (
             f"✓ Ready (HEAD: {head[:8]})"
@@ -705,19 +754,22 @@ def main() -> int:
         )
         print(status_msg, file=sys.stderr)
 
-        patch_text = ""
+        print(f"📊 Scanning files in {repo_dir}...", file=sys.stderr)
         if args.diff:
             print(f"🔍 Calculating diff against '{args.diff}'...", file=sys.stderr)
-            patch_text = get_patch(repo_dir, args.diff)
-            if not patch_text.strip():
+            base = resolve_diff_base(repo_dir, args.diff, is_url)
+            infos, patch_text = collect_diff(repo_dir, base, args.max_bytes, out_path)
+            if not infos and not patch_text.strip():
                 print(
-                    f"ℹ️  No changes found compared to '{args.diff}'.", file=sys.stderr
+                    f"ℹ️  No changes to display compared to '{args.diff}'.", file=sys.stderr
                 )
+        else:
+            infos = collect_files(
+                repo_dir, args.max_bytes, get_git_files(repo_dir), out_path
+            )
+            patch_text = ""
 
-        print(f"📊 Scanning files in {repo_dir}...", file=sys.stderr)
-        infos = collect_files(repo_dir, args.max_bytes, args.diff)
-
-        rendered_count = sum(1 for i in infos if i.decision.include)
+        rendered_count = sum(1 for i in infos if not i.skip_reason)
         skipped_count = len(infos) - rendered_count
         print(
             f"✓ Found {len(infos)} files total ({rendered_count} will be rendered, {skipped_count} skipped)",
@@ -725,27 +777,21 @@ def main() -> int:
         )
 
         print(f"🔨 Generating HTML...", file=sys.stderr)
-        display_name = args.source if is_url else str(repo_dir.resolve())
         html_out = build_html(
-            display_name, repo_dir, head, infos, patch_text, args.diff
+            source, repo_dir, head, infos, patch_text, args.diff
         )
 
-        out_path = pathlib.Path(args.out)
-        print(f"💾 Writing HTML file: {out_path.resolve()}", file=sys.stderr)
+        print(f"💾 Writing HTML file: {out_path}", file=sys.stderr)
         out_path.write_text(html_out, encoding="utf-8")
         file_size = out_path.stat().st_size
         print(f"✓ Wrote {bytes_human(file_size)} to {out_path}", file=sys.stderr)
 
         if not args.no_open:
             print(f"🌐 Opening {out_path} in browser...", file=sys.stderr)
-            webbrowser.open(f"file://{out_path.resolve()}")
+            webbrowser.open(out_path.as_uri())
 
         return 0
-    finally:
-        if tmpdir is not None:
-            print(f"🗑️  Cleaning up temporary directory: {tmpdir}", file=sys.stderr)
-            shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
