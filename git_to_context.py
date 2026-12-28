@@ -391,6 +391,27 @@ def build_html(
     patch_text: str = "",
     diff_ref: str = "",
 ) -> str:
+    source = html.escape(source_name)
+    header = f"""
+        <div><strong>Repository:</strong> <a href="{source}">{source}</a></div>
+        <small><strong>HEAD commit:</strong> {html.escape(head_commit)}</small>
+    """
+    return render_report(
+        repo_dir.name, infos, patch_text, diff_ref,
+        title=f"Flattened repo – {source_name}", header_html=header,
+    )
+
+
+def render_report(
+    root_name: str,
+    infos: List[FileInfo],
+    patch_text: str,
+    diff_ref: str,
+    *,
+    title: str,
+    header_html: str,
+) -> str:
+    """Render a report with a trusted header supplied by the caller."""
     formatter = HtmlFormatter(nowrap=False)
     pygments_css = formatter.get_style_defs(".highlight")
 
@@ -400,7 +421,7 @@ def build_html(
     skipped_large = [i for i in infos if i.skip_reason == "too_large"]
     skipped_locks = [i for i in infos if i.skip_reason == "lock_file"]
 
-    tree_text = generate_tree_from_infos(rendered, repo_dir.name)
+    tree_text = generate_tree_from_infos(rendered, root_name)
     cxml_text = generate_cxml_text(rendered, patch_text)
 
     toc_items: List[str] = []
@@ -481,20 +502,27 @@ def build_html(
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Flattened repo – {html.escape(source_name)}</title>
+<title>{html.escape(title)}</title>
 <style>
   body {{
     font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, 'Apple Color Emoji','Segoe UI Emoji';
     margin: 0; padding: 0; line-height: 1.45;
   }}
-  .container {{ max-width: 1100px; margin: 0 auto; padding: 0 1rem; }}
+  main.container {{
+    box-sizing: border-box;
+    width: 100%;
+    max-width: 1100px;
+    margin: 0 auto;
+    padding: 1rem 1rem 0;
+    overflow-wrap: anywhere;
+  }}
   .meta small {{ color: #666; }}
   .counts {{ margin-top: 0.25rem; color: #333; }}
   .muted {{ color: #777; font-weight: normal; font-size: 0.9em; }}
 
   /* Layout with sidebar */
-  .page {{ display: grid; grid-template-columns: 320px minmax(0,1fr); gap: 0; }}
   #sidebar {{
+    display: none;
     position: sticky; top: 0; align-self: start;
     height: 100vh; overflow: auto;
     border-right: 1px solid #eee; background: #fafbfc;
@@ -507,21 +535,22 @@ def build_html(
   .toc a {{ text-decoration: none; color: #0366d6; display: inline-block; text-decoration: none; }}
   .toc a:hover {{ text-decoration: underline; }}
 
-  main.container {{ padding-top: 1rem; }}
-
   pre {{ background: #f6f8fa; padding: 0.75rem; overflow: auto; border-radius: 6px; }}
   code {{ font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono','Courier New', monospace; }}
   .highlight {{ overflow-x: auto; }}
   .file-section {{ padding: 1rem; border-top: 1px solid #eee; }}
   .file-section h2 {{ margin: 0 0 0.5rem 0; font-size: 1.1rem; }}
   .file-body {{ margin-bottom: 0.5rem; }}
+  .file-body img {{ max-width: 100%; height: auto; }}
   .back-top {{ font-size: 0.9rem; }}
   .skip-list code {{ background: #f6f8fa; padding: 0.1rem 0.3rem; border-radius: 4px; }}
   .error {{ color: #b00020; background: #fff3f3; }}
 
-  /* Hide duplicate top TOC on wide screens */
-  .toc-top {{ display: block; }}
-  @media (min-width: 1000px) {{ .toc-top {{ display: none; }} }}
+  @media (min-width: 1000px) {{
+    .page {{ display: grid; grid-template-columns: 320px minmax(0, 1fr); }}
+    #sidebar {{ display: block; }}
+    .toc-top {{ display: none; }}
+  }}
 
   :target {{ scroll-margin-top: 8px; }}
 
@@ -529,6 +558,7 @@ def build_html(
   .view-toggle {{
     margin: 1rem 0;
     display: flex;
+    flex-wrap: wrap;
     gap: 0.5rem;
     align-items: center;
   }}
@@ -540,18 +570,18 @@ def build_html(
     border-radius: 6px;
     font-size: 0.9rem;
   }}
-  .toggle-btn.active {{
+  .toggle-btn[aria-pressed="true"] {{
     background: #0366d6;
     color: white;
     border-color: #0366d6;
   }}
-  .toggle-btn:hover:not(.active) {{
+  .toggle-btn[aria-pressed="false"]:hover {{
     background: #f6f8fa;
   }}
 
   /* LLM view */
-  #llm-view {{ display: none; }}
-  #llm-text {{
+  textarea#llm-text {{
+    box-sizing: border-box;
     width: 100%;
     height: 70vh;
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -587,8 +617,7 @@ def build_html(
 
     <section>
         <div class="meta">
-        <div><strong>Repository:</strong> <a href="{html.escape(source_name)}">{html.escape(source_name)}</a></div>
-        <small><strong>HEAD commit:</strong> {html.escape(head_commit)}</small>
+        {header_html}
         <div class="counts">
             <strong>Total files:</strong> {len(infos)} · <strong>Rendered:</strong> {len(rendered)} · <strong>Skipped:</strong> {len(infos) - len(rendered)}
         </div>
@@ -597,8 +626,8 @@ def build_html(
 
     <div class="view-toggle">
       <strong>View:</strong>
-      <button class="toggle-btn active" onclick="showHumanView()">👤 Human</button>
-      <button class="toggle-btn" onclick="showLLMView()">🤖 LLM</button>
+      <button class="toggle-btn" aria-pressed="true" aria-controls="human-view">👤 Human</button>
+      <button class="toggle-btn" aria-pressed="false" aria-controls="llm-view">🤖 LLM</button>
     </div>
 
     <div id="human-view">
@@ -620,11 +649,11 @@ def build_html(
       {"".join(sections)}
     </div>
 
-    <div id="llm-view">
+    <div id="llm-view" hidden>
       <section>
-        <h2>🤖 LLM View - CXML Format</h2>
+        <h2 id="llm-title">🤖 LLM View - CXML Format</h2>
         <p>Copy the text below and paste it to an LLM for analysis:</p>
-        <textarea id="llm-text" readonly>{html.escape(cxml_text)}</textarea>
+        <textarea id="llm-text" readonly aria-labelledby="llm-title">{html.escape(cxml_text)}</textarea>
         <div class="copy-hint">
           💡 <strong>Tip:</strong> Click in the text area and press Ctrl+A (Cmd+A on Mac) to select all, then Ctrl+C (Cmd+C) to copy.
         </div>
@@ -634,26 +663,28 @@ def build_html(
 </div>
 
 <script>
-function showHumanView() {{
-  document.getElementById('human-view').style.display = 'block';
-  document.getElementById('llm-view').style.display = 'none';
-  document.querySelectorAll('.toggle-btn').forEach(btn => btn.classList.remove('active'));
-  event.target.classList.add('active');
-}}
-
-function showLLMView() {{
-  document.getElementById('human-view').style.display = 'none';
-  document.getElementById('llm-view').style.display = 'block';
-  document.querySelectorAll('.toggle-btn').forEach(btn => btn.classList.remove('active'));
-  event.target.classList.add('active');
-
-  // Auto-select all text when switching to LLM view for easy copying
-  setTimeout(() => {{
-    const textArea = document.getElementById('llm-text');
-    textArea.focus();
+// Markdown can contain its own buttons and headings with matching IDs.
+const report = document.querySelector('main.container');
+const buttons = report.querySelectorAll(':scope > .view-toggle > button');
+function showView(id) {{
+  for (const button of buttons) {{
+    const panel = report.querySelector(':scope > #' + button.getAttribute('aria-controls'));
+    panel.hidden = panel.id !== id;
+    button.setAttribute('aria-pressed', String(!panel.hidden));
+  }}
+  if (id === 'llm-view') {{
+    const textArea = report.querySelector(':scope > #llm-view textarea');
+    textArea.focus({{ preventScroll: true }});
     textArea.select();
-  }}, 100);
+  }}
 }}
+for (const button of buttons) {{
+  button.addEventListener('click', () => showView(button.getAttribute('aria-controls')));
+}}
+// Reveal the target before the browser follows a file link from LLM view.
+document.getElementById('sidebar').addEventListener('click', event => {{
+  if (event.target.closest('a[href^="#file-"]')) showView('human-view');
+}});
 </script>
 </body>
 </html>

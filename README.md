@@ -7,6 +7,8 @@
 
 `gtc` turns a project or a set of Git changes into one HTML page. Browse the code, then copy it into [Google AI Studio](https://aistudio.google.com/) or another chat for a second opinion. You can review local changes before you commit or push them.
 
+**[Live demo](https://ivanbaluta.github.io/git-to-context/)** - Review a sample patch in Human view, then switch to LLM view to see what you would copy into a chat.
+
 ## Quick start
 
 With Python 3.10+ and Git installed, run these commands from the repository you want to review.
@@ -87,6 +89,8 @@ cd git-to-context
 python -m pip install -e .
 python -m unittest discover -s tests -v
 ```
+
+To preview the demo locally, run `python -m docs.build_demo ../gtc-demo/index.html` from the project root and open the resulting HTML file. The demo uses a temporary Git repository with the shipping example above.
 
 ## Related projects
 
