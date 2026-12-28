@@ -88,6 +88,10 @@ python -m pip install -e .
 python -m unittest discover -s tests -v
 ```
 
+## Related projects
+
+[AI Studio Chat Visualizer](https://github.com/ivanbaluta/aistudio-chat-visualizer) shows your Google AI Studio conversations as a tree. Follow the branches of a code review and tag the chats you want to revisit.
+
 ## Credits & License
 
 Based on the original [rendergit](https://github.com/karpathy/rendergit) by Andrej Karpathy.
